@@ -3,18 +3,32 @@ name: Build BIG Browser APK
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: big-browser-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
+    name: Build Android Debug APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout main branch
         uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -23,28 +37,93 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Extract Android project
+      - name: Locate Android project
+        shell: bash
         run: |
-          mkdir project-source
-          unzip -q BIG_BROWSER_ANDROID.zip -d project-source
-          WRAPPER=$(find project-source -type f -name gradlew -print -quit)
-          if [ -z "$WRAPPER" ]; then
-            echo "gradlew not found"
+          set -euo pipefail
+
+          PROJECT_DIR=""
+
+          while IFS= read -r file; do
+            candidate="$(dirname "$file")"
+            if [ -f "$candidate/app/build.gradle.kts" ]; then
+              PROJECT_DIR="$candidate"
+              break
+            fi
+          done < <(find . -name settings.gradle.kts -not -path './.git/*')
+
+          if [ -z "$PROJECT_DIR" ]; then
+            mkdir -p "$RUNNER_TEMP/big-browser-source"
+
+            ZIP_FILE=""
+            while IFS= read -r file; do
+              ZIP_FILE="$file"
+              break
+            done < <(find . -maxdepth 2 -type f -iname '*.zip')
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No Android project or ZIP found."
+              exit 1
+            fi
+
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/big-browser-source"
+
+            while IFS= read -r file; do
+              candidate="$(dirname "$file")"
+              if [ -f "$candidate/app/build.gradle.kts" ]; then
+                PROJECT_DIR="$candidate"
+                break
+              fi
+            done < <(find "$RUNNER_TEMP/big-browser-source" -name settings.gradle.kts)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Android Gradle project structure not found."
             exit 1
           fi
-          PROJECT_DIR=$(dirname "$WRAPPER")
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          chmod +x "$WRAPPER"
+          echo "Android project found at: $PROJECT_DIR"
 
-      - name: Build APK
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Validate project files
+        shell: bash
         run: |
-          cd "$PROJECT_DIR"
-          ./gradlew assembleDebug
+          set -euo pipefail
+          test -f "$PROJECT_DIR/settings.gradle.kts"
+          test -f "$PROJECT_DIR/build.gradle.kts"
+          test -f "$PROJECT_DIR/app/build.gradle.kts"
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+          test -f "$PROJECT_DIR/app/google-services.json"
 
-      - name: Upload APK
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Find generated APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/apk-output"
+          cp "$APK" "$RUNNER_TEMP/apk-output/BIG-Browser-debug.apk"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: BIG-Browser-APK
-          path: project-source/**/build/outputs/apk/debug/*.apk
+          path: ${{ runner.temp }}/apk-output/BIG-Browser-debug.apk
           if-no-files-found: error
+          retention-days: 14
           
